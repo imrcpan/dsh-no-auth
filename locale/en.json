@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Web token bypass",
+    "description": "Skips the Web client's launch-token check for hosts DeepSeek Harness already trusts, so the GUI opens without a ?token= URL — convenient for devcontainers and local proxies. Warning: this removes the browser authentication gate; use it only where the port is not exposed."
+  }
+}

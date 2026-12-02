@@ -1,0 +1,3 @@
+- insert:
+    - id: no-auth
+      name: dsh-no-auth

@@ -1,0 +1,29 @@
+name: check
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Unit tests
+        run: node --test test/no-auth.test.mjs
+      - name: Syntax-check the plugin
+        run: node --check index.js
+      - name: Validate the manifest and locale resources
+        run: |
+          node -e "JSON.parse(require('node:fs').readFileSync('package.json','utf8'))"
+          node --input-type=module -e "
+          import { readdirSync, readFileSync } from 'node:fs'
+          for (const file of readdirSync('locale')) {
+            const parsed = JSON.parse(readFileSync('locale/' + file, 'utf8'))
+            if (!parsed.meta?.title || !parsed.meta?.description) throw new Error('missing meta in ' + file)
+          }
+          console.log('locale resources ok')
+          "
