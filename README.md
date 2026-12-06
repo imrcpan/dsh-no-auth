@@ -12,6 +12,12 @@ dsh plugin --profile web add github:imrcpan/dsh-no-auth
 dsh plugin --profile desktop add github:imrcpan/dsh-no-auth
 ```
 
+Or use other home path:
+
+```sh
+DSH_HOME=/path/to/some dsh plugin --profile web add github:imrcpan/dsh-no-auth
+```
+
 Then restart DSH and open the plain address, without a token.
 
 ### Uninstall
