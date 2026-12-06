@@ -1,6 +1,6 @@
 # dsh-no-auth
 
-Close DSH token auth, use caddy or nginx auth as your own risk.
+Close DSH token auth, use caddy or nginx auth at your own risk.
 
 ## Install
 

@@ -1,7 +1,7 @@
 {
   "name": "dsh-no-auth",
-  "version": "1.1.0",
-  "description": "DeepSeek Harness plugin that skips the Web client's launch-token check, so the GUI opens without a ?token= URL — convenient for devcontainers and local proxies.",
+  "version": "2.0.0",
+  "description": "DeepSeek Harness plugin that disables every Web authentication gate — launch token, session and API cookies, Host/Origin trust fence, WebSocket admission, and tokenized startup URLs — so the GUI and API are reachable from loopback and remote hosts without credentials.",
   "license": "MIT",
   "type": "module",
   "keywords": [
@@ -9,7 +9,9 @@
     "dsh-plugin",
     "deepseek-harness",
     "devcontainer",
-    "authentication"
+    "no-auth",
+    "authentication",
+    "web-auth"
   ],
   "engines": {
     "dsh": ">=0.2.2-rc.5 <0.3.0"

@@ -1,222 +1,174 @@
 /**
- * dsh-no-auth — skip the Web client's token exchange on startup.
+ * dsh-no-auth — disable every Web authentication gate in DeepSeek Harness.
  *
- * DeepSeek Harness protects the browser UI with a one-time launch token: the
- * first request must carry `?token=…`, which mints a signed session cookie and
- * redirects to the clean URL. Inside a devcontainer, or behind a local proxy,
- * that token never reaches the browser that opens the published address, so the
- * UI answers 401.
+ * DSH protects its browser UI and API with several independent gates:
  *
- * This plugin intercepts the index authorization of `ctx.connection` and, for a
- * request from a host the server already trusts, mints the same v1 cookie the
- * stock flow would mint, then redirects. The Host/Origin fence is untouched: an
- * untrusted Host header still receives the stock refusal, and the token flow
- * still works everywhere else.
+ *  1. a per-process launch token, exchanged at `GET /` and `GET /connect`;
+ *  2. an authority-bound signed session cookie, required by the index and
+ *     every `/api` request;
+ *  3. a signed API credential for non-browser clients and WebSocket upgrades;
+ *  4. a Host/Origin trust fence that rejects undeclared remote authorities;
+ *  5. the tokenized startup URL that `dsh web` prints and opens.
  *
- * It reads private members of the browser-auth owner (`secret`,
- * `maxAgeMilliseconds`) because DSH exposes no public cookie-minting API. If a
- * future release changes them, the plugin logs a warning and leaves the token
- * gate enabled — it never weakens the gate to guess.
+ * This plugin replaces the connection service's policy gates so every request
+ * is admitted as the Harness owner Peer: no token, no cookie, no API
+ * credential, no Host/Origin fence, and no tokenized URL. Loopback and remote
+ * hosts behave identically; a reverse proxy does not need `trustedHosts`.
+ *
+ * This is intentionally unsafe. Anyone who can reach the listener has full
+ * owner control of the Harness. Use it only behind network isolation or an
+ * authenticating reverse proxy, and never expose it to an untrusted network.
+ *
+ * The plugin fails closed: if a DSH release does not expose the same gates,
+ * it logs a warning and leaves authentication enabled rather than guessing at
+ * a weaker seam.
  * @module dsh-no-auth
  */
-
-import { createHash, createHmac } from 'node:crypto'
 
 /** Bundle-level plugin name (the Loader row carries its own id). */
 export const name = 'no-auth'
 
-/** The index authorization lives on the Web connection service. */
+/** The authentication gates live on the Web connection service. */
 export const inject = ['connection']
 
 /** Marks a connection already patched by this plugin. */
 const PATCHED = Symbol.for('dsh-no-auth.patched')
 
-/** Cookie name prefix the browser-auth owner uses for its v1 session cookie. */
-const COOKIE_PREFIX = 'dsh-auth-'
-
-/** Loopback hostnames, always allowed even under a configured restriction. */
-const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1'])
+/**
+ * Connection-service methods that enforce authentication or trust. Replacing
+ * all of them disables the complete Web authentication boundary; every stock
+ * consumer (index, `/api`, RPC channels, WebSocket upgrades, the inspector and
+ * open-in-app routes) reads one of these methods.
+ */
+const GATES = [
+  'admit',
+  'requestRejection',
+  'admitConnection',
+  'authorizeIndex',
+  'authorizeConnect',
+  'authenticatedUrl',
+  'isTrusted',
+]
 
 /**
- * Skip the token exchange for trusted hosts.
- * @param ctx - Host context.
- * @param config - optional `{ allowHosts }` restriction from the Loader row.
+ * Patch the connection service for this plugin's lifetime.
+ * @param ctx - Host context carrying `connection`.
  */
-export function apply(ctx, config) {
+export function apply(ctx) {
   const connection = ctx.connection
-  const auth = connection?.browserAuth
-  const stock = connection?.authorizeIndex
-  if (typeof stock !== 'function'
-    || typeof connection?.admit !== 'function'
-    || auth === null || typeof auth !== 'object'
-    || typeof auth.secret === 'undefined'
-    || typeof auth.maxAgeMilliseconds !== 'number'
-    || !Number.isSafeInteger(auth.maxAgeMilliseconds)
-    || auth.maxAgeMilliseconds <= 0) {
-    ctx.logger?.warn?.('dsh-no-auth: this DeepSeek Harness release does not expose the browser-auth internals this plugin patches; the token gate stays enabled')
+  if (!isPatchable(connection)) {
+    ctx.logger?.warn?.('dsh-no-auth: this DeepSeek Harness release does not expose the connection gates this plugin patches; authentication stays enabled')
     return
   }
   if (connection[PATCHED] === true) {
     ctx.logger?.warn?.('dsh-no-auth: this connection is already patched; the extra row is redundant')
     return
   }
-  const origin = stock.bind(connection)
-  const allowHosts = normalizeAllowHosts(config?.allowHosts)
-  const patched = (request, response) => {
-    // `admit` separates the two questions the stock flow answers together:
-    // 403 means the Host/Origin fence rejected the request, while 401 means the
-    // host is trusted but the browser holds no valid session. Only the second
-    // one is a candidate for the bypass.
-    let admission
-    try {
-      admission = connection.admit(request)
-    } catch {
-      return origin(request, response)
-    }
-    if (admission === null || typeof admission !== 'object' || 'peer' in admission) return origin(request, response)
-    if (admission.rejection !== 401) return origin(request, response)
-    const host = readHost(request)
-    if (host === undefined || !hostAllowed(host, allowHosts)) return origin(request, response)
-    // Only the listener's own protocol decides `Secure`, never a forwarded header.
-    const secure = ctx.get('webServer')?.protocol === 'https:'
-    // The stock flow keys the cookie on this normalized audience; mint the
-    // identical value so `decodeCookie` accepts it for any Host spelling.
-    const authority = requestAuthority(host, secure)
-    if (authority === undefined) return origin(request, response)
-    return authorizeBypassed(auth, response, authority, secure)
+
+  const peer = connection.browserPeer
+  const originals = new Map(GATES.map(gate => [gate, connection[gate]]))
+  const remoteAuthorities = connection.allowsRemoteAuthorities
+
+  const replacements = {
+    /** Every request speaks for the owner Peer; no credential is consulted. */
+    admit: () => ({ peer }),
+    /** Helper consumers see no refusal, matching the admitted `/api` routes. */
+    requestRejection: () => undefined,
+    /** Every WebSocket upgrade is admitted; the shared Peer has no socket. */
+    admitConnection: () => ({ peer, release: () => Promise.resolve() }),
+    /** Serve the index directly: no token exchange, cookie, or redirect. */
+    authorizeIndex: () => true,
+    /** Redirect API callers to the mux without requiring a launch token. */
+    authorizeConnect: tokenlessConnect,
+    /** Print and open the clean application URL instead of a tokenized one. */
+    authenticatedUrl: cleanUrl,
+    /** The Host/Origin fence no longer rejects any authority. */
+    isTrusted: () => true,
   }
+
   ctx.effect(() => {
     connection[PATCHED] = true
-    connection.authorizeIndex = patched
+    for (const gate of GATES) connection[gate] = replacements[gate]
+    // Other Host features sample this flag to decide whether remote browsers
+    // can reach the machine (for example the adaptive directory picker).
+    connection.allowsRemoteAuthorities = true
     return () => {
       delete connection[PATCHED]
-      if (connection.authorizeIndex === patched) connection.authorizeIndex = stock
+      for (const gate of GATES) {
+        if (connection[gate] === replacements[gate]) connection[gate] = originals.get(gate)
+      }
+      connection.allowsRemoteAuthorities = remoteAuthorities
     }
-  }, 'no-auth: index authorization')
+  }, 'no-auth: connection authentication gates')
 }
 
 /**
- * Mint the browser session cookie for one trusted authority and redirect.
- * @param auth - browser-auth owner providing the signing secret and lifetime.
- * @param response - index response shim owned on the bypass path.
- * @param authority - normalized audience the cookie is scoped to.
- * @param secure - whether the receiving listener serves TLS.
- * @returns false, meaning the response was written.
+ * Whether this connection exposes every gate this plugin replaces. A missing
+ * member means the release changed its authentication seam; refusing to patch
+ * keeps the stock authentication in place instead of disabling only part of it.
+ * @param connection - `ctx.connection`.
+ * @returns true when every required member is present.
  */
-function authorizeBypassed(auth, response, authority, secure) {
-  const issuedAt = Date.now()
-  const maxAgeMilliseconds = auth.maxAgeMilliseconds
-  const expiresAt = issuedAt + maxAgeMilliseconds
-  const body = encodeBase64Url(JSON.stringify({ version: 1, authority, issuedAt, expiresAt }))
-  const signature = encodeBase64Url(createHmac('sha256', auth.secret).update(body).digest())
-  const cookieName = COOKIE_PREFIX + encodeBase64Url(createHash('sha256').update(authority).digest())
-  let cookie = `${cookieName}=v1.${body}.${signature}; `
-    + `Max-Age=${String(Math.floor(maxAgeMilliseconds / 1e3))}; `
-    + `Expires=${new Date(expiresAt).toUTCString()}; Path=/; HttpOnly; SameSite=Strict`
-  if (secure) cookie += '; Secure'
-  // The index response shim exposes writeHead/end only; there is no setHeader().
-  response.writeHead(303, {
+function isPatchable(connection) {
+  if (connection === null || typeof connection !== 'object') return false
+  if (connection.browserPeer === null || typeof connection.browserPeer !== 'object') return false
+  if (typeof connection.allowsRemoteAuthorities !== 'boolean') return false
+  return GATES.every(gate => typeof connection[gate] === 'function')
+}
+
+/**
+ * Complete a `/connect` request without a launch token.
+ *
+ * The stock endpoint validates the token and mints a signed API cookie bound
+ * to a freshly published Peer. With authentication disabled no cookie is
+ * needed: every API request already admits as the shared owner Peer, so the
+ * redirect skips credential creation while preserving the endpoint's input
+ * validation and mux destination.
+ * @param request - index request reaching `GET /connect`.
+ * @param response - response owned by this handler.
+ */
+function tokenlessConnect(request, response) {
+  const url = new URL(request?.url ?? '/', 'http://dsh.invalid')
+  const declarations = url.searchParams.getAll('interactions')
+  const interactions = declarations[0] ?? 'none'
+  if (declarations.length > 1 || (interactions !== 'answer' && interactions !== 'none')) {
+    response.writeHead(400, {
+      'cache-control': 'no-store',
+      'content-type': 'text/plain; charset=utf-8',
+    })
+    response.end('interactions must be declared once as answer or none\n')
+    return
+  }
+  if (request?.method !== 'GET') {
+    response.writeHead(405, {
+      allow: 'GET',
+      'cache-control': 'no-store',
+    })
+    response.end()
+    return
+  }
+  response.writeHead(302, {
     'cache-control': 'no-store',
-    location: './',
+    location: './api/remote.mux',
     'referrer-policy': 'no-referrer',
-    'set-cookie': cookie,
   })
   response.end()
-  return false
 }
 
 /**
- * Read the request's Host header from either header representation DSH accepts.
- * @param request - index request.
- * @returns the header value, or undefined when it is absent.
+ * Remove the launch token from a URL while preserving its authority, path,
+ * query string, and fragment.
+ * @param baseUrl - clean or tokenized application URL.
+ * @returns the same URL without a `token` query parameter.
  */
-function readHost(request) {
-  const headers = request?.headers
-  if (headers === undefined || headers === null) return undefined
-  if (typeof headers.get === 'function') {
-    const value = headers.get('host')
-    return typeof value === 'string' && value !== '' ? value : undefined
-  }
-  if (typeof headers !== 'object') return undefined
-  for (const [key, value] of Object.entries(headers)) {
-    if (key.toLowerCase() !== 'host') continue
-    const first = Array.isArray(value) ? value[0] : value
-    return typeof first === 'string' && first !== '' ? first : undefined
-  }
-  return undefined
-}
-
-/**
- * Normalize one Host header into the audience the cookie is keyed on, exactly
- * as the stock browser-auth flow does.
- * @param host - Host header value, which may carry a port.
- * @param secure - whether the receiving listener serves TLS.
- * @returns the normalized authority, or undefined for a malformed Host.
- */
-function requestAuthority(host, secure) {
+function cleanUrl(baseUrl) {
+  let url
   try {
-    const url = new URL(`${secure ? 'https:' : 'http:'}//${host}`)
-    return secure ? url.origin : url.host
+    url = new URL(baseUrl)
   } catch {
-    return undefined
+    return baseUrl
   }
-}
-
-/**
- * Normalize the configured host restriction.
- * @param configured - `allowHosts` from the Loader row: an array of hosts, one
- * host string, or `"*"` to drop the plugin's own restriction.
- * @returns lowercased entries; an empty set and the `*` entry both mean "any
- * trusted host".
- */
-function normalizeAllowHosts(configured) {
-  if (typeof configured === 'string') configured = [configured]
-  if (!Array.isArray(configured)) return new Set()
-  return new Set(configured
-    .filter(entry => typeof entry === 'string')
-    .map(entry => entry.trim().toLowerCase())
-    .filter(entry => entry !== ''))
-}
-
-/**
- * Decide whether this host may use the bypass.
- * @param host - Host header value, which may carry a port.
- * @param allowHosts - configured restriction; empty allows every trusted host.
- * @returns true when the bypass applies.
- */
-function hostAllowed(host, allowHosts) {
-  // No restriction, or the explicit wildcard: every host that already passed
-  // the server's own Host/Origin fence is allowed.
-  if (allowHosts.size === 0 || allowHosts.has('*')) return true
-  const full = host.trim().toLowerCase()
-  const name = hostnameOf(full)
-  // Loopback stays reachable even under a restriction, so a narrow allowlist
-  // can never lock the operator out of the machine-local UI.
-  if (LOOPBACK.has(name)) return true
-  return allowHosts.has(full) || allowHosts.has(name)
-}
-
-/**
- * @param host - lowercased host header value.
- * @returns the hostname without a port, unwrapping an IPv6 literal.
- */
-function hostnameOf(host) {
-  if (host.startsWith('[')) {
-    const end = host.indexOf(']')
-    return end === -1 ? host : host.slice(1, end)
-  }
-  const colon = host.lastIndexOf(':')
-  return colon === -1 ? host : host.slice(0, colon)
-}
-
-/**
- * @param input - string or Buffer to encode.
- * @returns base64url without padding.
- */
-function encodeBase64Url(input) {
-  return Buffer.from(input)
-    .toString('base64')
-    .replaceAll('+', '-')
-    .replaceAll('/', '_')
-    .replace(/=+$/u, '')
+  if (!url.searchParams.has('token')) return baseUrl
+  url.searchParams.delete('token')
+  return url.href
 }
